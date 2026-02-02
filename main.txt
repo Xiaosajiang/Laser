@@ -1,0 +1,606 @@
+# ================ Import dependencies ================
+import serial
+import numpy as np
+import struct
+import csv
+import time
+import os
+import torch
+import torch.nn as nn
+from datetime import datetime
+from collections import deque
+from dataclasses import dataclass
+from sklearn.preprocessing import StandardScaler
+
+# ================ PID model class definition ================
+class PIDPredictor(nn.Module):
+    def __init__(self, input_size=3, hidden_size=64, output_size=4):
+        super().__init__()
+        self.lstm = nn.LSTM(input_size=input_size, hidden_size=hidden_size,
+                            num_layers=1, batch_first=True)
+        self.fc = nn.Sequential(nn.Linear(hidden_size, 32),
+                                nn.ReLU(), nn.Linear(32, output_size),
+                                nn.Softplus())
+
+    def forward(self, x):
+        lstm_out, _ = self.lstm(x)
+        return self.fc(lstm_out[:, -1, :])
+
+
+class AbsolutePIDLoss(nn.Module):
+    def forward(self, pred, true, feat):
+        e, integral, derivative = feat[:, -1, 0], feat[:, -1, 1], feat[:, -1, 2]
+        return ((pred[:, 0] * e + pred[:, 1] * integral +
+                 pred[:, 2] * derivative - true.squeeze()) ** 2).mean()
+
+
+class AbsolutePIDController:
+    def __init__(self, input_size=3, hidden_size=64, seq_length=50, dt=0.1,
+                 initial_x=0.0, x_min=0.0, x_max=100.0,
+                 target=60.0, learning_rate=1e-3,
+                 integral_window_size=50, control_direction=1,
+                 name="", control_type="unidirectional",
+                 initial_pid_params=(1.5, 0, 0)):
+        self.name = name
+        self.seq_length = seq_length
+        self.dt = dt
+        self.x = initial_x
+        self.x_min = x_min
+        self.x_max = x_max
+        self.target = target
+        self.control_direction = control_direction
+        self.error_history = deque(maxlen=seq_length)
+        self.time_history = deque(maxlen=seq_length)
+        self.integral_history = deque(maxlen=seq_length)
+        self.derivative_history = deque(maxlen=seq_length)
+        self.u_history = deque(maxlen=seq_length)
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+        self.integral_window_size = integral_window_size
+        self.accumulated_integral = 0.0
+        self.integral_limit = 100.0
+        self.control_type = control_type
+
+        if len(initial_pid_params) not in (3, 4):
+            raise ValueError("initial_pid_params must have length 3 or 4, "
+                             "representing Kp, Ki, Kd (and optional bias)")
+        output_size = len(initial_pid_params)
+        if output_size == 3:
+            self.initial_kp, self.initial_ki, self.initial_kd = initial_pid_params
+            self.initial_bias = 0.0
+        else:
+            self.initial_kp, self.initial_ki, self.initial_kd, self.initial_bias = initial_pid_params
+
+        self.current_kp = self.initial_kp
+        self.current_ki = self.initial_ki
+        self.current_kd = self.initial_kd
+
+        self.model = PIDPredictor(input_size=input_size,
+                                  hidden_size=hidden_size,
+                                  output_size=output_size)
+
+        self.scaler = StandardScaler()
+        self.scaler_fitted = False
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=learning_rate)
+        self.loss_fn = AbsolutePIDLoss()
+        self.data_collected = 0
+        self.training_started = False
+        self.model_trained_once = False
+        self.integral_window_actual_time = 0.0
+        self.prev_update_time = None
+
+        self.bias_estimate = self.initial_bias
+        self.bias_smoothing_factor = 0.4
+        self.bias_lock_seconds = 120.0
+        self.last_bias_update_time = None
+        self.bias_locked = False
+        self.steady_state_threshold = 0.005
+        self.steady_state_count = 0
+        self.steady_state_required_count = 10
+
+    def set_target(self, new_target):
+        self.target = new_target
+        if len(self.error_history) > 0:
+            last_y = self.target - self.error_history[-1]
+            new_error = self.control_direction * (self.target - last_y)
+            self.error_history[-1] = new_error
+
+    def _initialize_model_with_pid_params(self):
+        last_fc_layer = self.model.fc[2]
+        if isinstance(last_fc_layer, nn.Linear):
+            with torch.no_grad():
+                last_fc_layer.weight.zero_()
+                initial_params = np.array([self.current_kp, self.current_ki,
+                                           self.current_kd, self.bias_estimate],
+                                          dtype=np.float32)
+                if last_fc_layer.bias.size(0) >= len(initial_params):
+                    last_fc_layer.bias[:len(initial_params)] = torch.tensor(initial_params,
+                                                                            dtype=torch.float32)
+                else:
+                    print(
+                        f"Warning: initial PID parameter dimension ({len(initial_params)}) "
+                        f"and neural network output layer ({last_fc_layer.bias.size(0)}) do not match")
+                    limited_params = initial_params[:last_fc_layer.bias.size(0)]
+                    last_fc_layer.bias.copy_(torch.tensor(limited_params, dtype=torch.float32))
+        else:
+            print("Warning: the third element in the sequence is the last linear layer.")
+
+    def reset_parameters(self, new_kp=None, new_ki=None, new_kd=None, new_bias=None):
+        if new_kp is not None:
+            self.current_kp = new_kp
+        if new_ki is not None:
+            self.current_ki = new_ki
+        if new_kd is not None:
+            self.current_kd = new_kd
+        if new_bias is not None:
+            self.bias_estimate = new_bias
+        initial_params = np.array([self.current_kp, self.current_ki,
+                                   self.current_kd, self.bias_estimate], dtype=np.float32)
+        old_output_size = self.model.fc[2].bias.size(0)
+        if old_output_size != len(initial_params):
+            print("Recreate neural network to match initial parameters.")
+            self.model = PIDPredictor(input_size=3,
+                                      hidden_size=64,
+                                      output_size=len(initial_params))
+        self._initialize_model_with_pid_params()
+        self.scaler = StandardScaler()
+        self.scaler_fitted = False
+        self.data_collected = 0
+        self.training_started = False
+        self.model_trained_once = False
+        self.accumulated_integral = 0.0
+        self.integral_window_actual_time = 0.0
+        self.prev_update_time = None
+        self.last_bias_update_time = None
+        self.bias_locked = False
+        self.steady_state_count = 0
+
+    def set_bias_based_on_temperature(self, temp):
+        if temp < 22.0:
+            new_bias = self.initial_bias - 0.2
+        elif 22.0 <= temp <= 28.0:
+            new_bias = self.initial_bias
+        else:
+            new_bias = self.initial_bias + 0.2
+        self.bias_estimate = new_bias
+        self.last_bias_update_time = time.time()
+        self.bias_locked = False
+        self.steady_state_count = 0
+        print(f"{self.name} controller: set new bias={new_bias:.4f}mA based on temperature {temp:.2f}°C")
+
+    def update(self, y_actual):
+        current_time = time.time()
+        if self.prev_update_time is None:
+            dt_effective = self.dt
+        else:
+            dt_effective = max(current_time - self.prev_update_time, 1e-3)
+        self.prev_update_time = current_time
+
+        e = self.control_direction * (self.target - y_actual)
+        self.error_history.append(e)
+        self.time_history.append(dt_effective)
+        self.integral_history.append(self.accumulated_integral)
+        if len(self.error_history) > 1:
+            derivative_value = (self.error_history[-1] - self.error_history[-2]) / dt_effective
+        else:
+            derivative_value = 0.0
+        self.derivative_history.append(derivative_value)
+        self.accumulated_integral += e * dt_effective
+        self.integral_window_actual_time += dt_effective
+        while self.integral_window_actual_time > self.integral_window_size and len(self.error_history) > 1:
+            earliest_error = self.error_history[0]
+            earliest_dt = self.time_history[0]
+            self.accumulated_integral -= earliest_error * earliest_dt
+            self.integral_window_actual_time -= earliest_dt
+            self.error_history.popleft()
+            self.time_history.popleft()
+        self.accumulated_integral = np.clip(self.accumulated_integral,
+                                            -self.integral_limit,
+                                            self.integral_limit)
+
+        e_current = e
+        integral_current = self.accumulated_integral
+        derivative_current = derivative_value
+
+        if abs(e_current) < self.steady_state_threshold:
+            self.steady_state_count += 1
+        else:
+            self.steady_state_count = 0
+        is_steady_state = self.steady_state_count >= self.steady_state_required_count
+
+        if is_steady_state and not self.bias_locked:
+            if self.last_bias_update_time is None:
+                self.last_bias_update_time = current_time
+            else:
+                elapsed = current_time - self.last_bias_update_time
+                new_bias = 0.9 * self.bias_estimate + 0.1 * self.x
+                self.bias_estimate = new_bias
+                print(
+                    f"{self.name} controller: steady-state detection | "
+                    f"new bias={new_bias:.4f} | smoothed={self.bias_estimate:.4f} | lock started")
+                self.last_bias_update_time = current_time
+                if elapsed >= self.bias_lock_seconds:
+                    self.bias_locked = True
+        else:
+            if not is_steady_state:
+                self.last_bias_update_time = None
+                self.bias_locked = False
+
+        if len(self.error_history) >= self.seq_length:
+            features = np.column_stack((
+                list(self.error_history),
+                list(self.integral_history),
+                list(self.derivative_history)
+            )).astype(np.float32)
+            features = features.reshape(1, -1, self.input_size)
+            if not self.scaler_fitted:
+                temps = features.reshape(-1, self.input_size)
+                self.scaler.fit(temps)
+                self.scaler_fitted = True
+            if self.scaler_fitted:
+                features_norm = self.scaler.transform(features.reshape(-1, self.input_size))
+                features_norm = torch.tensor(features_norm.reshape(1, -1, self.input_size),
+                                             dtype=torch.float32)
+            else:
+                features_norm = torch.tensor(features, dtype=torch.float32)
+            with torch.no_grad():
+                pid_params = self.model(features_norm).squeeze(0).detach().numpy()
+            if pid_params.size == 3:
+                kp, ki, kd = pid_params
+                bias_add = 0.0
+            elif pid_params.size >= 4:
+                kp, ki, kd, bias_add = pid_params[:4]
+            else:
+                kp, ki, kd = self.current_kp, self.current_ki, self.current_kd
+                bias_add = 0.0
+            self.current_kp = float(np.clip(kp, 0, 10))
+            self.current_ki = float(np.clip(ki, 0, 10))
+            self.current_kd = float(np.clip(kd, 0, 10))
+            self.bias_estimate += float(np.clip(bias_add, -0.01, 0.01))
+            self.bias_estimate = float(np.clip(self.bias_estimate, -10, 10))
+            u = (self.current_kp * e_current +
+                 self.current_ki * integral_current +
+                 self.current_kd * derivative_current +
+                 self.bias_estimate)
+        else:
+            u = (self.current_kp * e_current +
+                 self.current_ki * integral_current +
+                 self.current_kd * derivative_current +
+                 self.bias_estimate)
+
+        if len(self.u_history) > 0:
+            last_u = self.u_history[-1]
+            max_step = 10.0
+            delta_u = np.clip(u - last_u, -max_step, max_step)
+            u = last_u + delta_u
+
+        u = float(np.clip(u, self.x_min, self.x_max))
+        self.u_history.append(u)
+        self.x = u
+        return u, e_current, integral_current, derivative_current
+
+    def online_train(self, y_actual, u):
+        if len(self.error_history) < 2:
+            return
+        e_prev = self.error_history[-2]
+        e_current = self.error_history[-1]
+        dy = y_actual - (self.target - e_prev)
+        if dy == 0:
+            return
+        du = u - (self.u_history[-2] if len(self.u_history) >= 2 else u)
+        if du == 0:
+            return
+        local_gain = du / dy
+        target_output = np.array([local_gain], dtype=np.float32)
+        self.data_collected += 1
+        if not self.training_started and self.data_collected >= 100:
+            self.training_started = True
+            print(
+                f"\n====== {self.name} controller: collected {self.data_collected} samples, "
+                f"starting online training ======")
+        if not self.training_started:
+            return
+
+        features = np.column_stack((
+            list(self.error_history),
+            list(self.integral_history),
+            list(self.derivative_history)
+        )).astype(np.float32).reshape(1, -1, self.input_size)
+        if self.scaler_fitted:
+            features_norm = self.scaler.transform(features.reshape(-1, self.input_size))
+            features_norm = torch.tensor(features_norm.reshape(1, -1, self.input_size),
+                                         dtype=torch.float32)
+        else:
+            features_norm = torch.tensor(features, dtype=torch.float32)
+
+        target_tensor = torch.tensor(target_output.reshape(-1, 1), dtype=torch.float32)
+        self.optimizer.zero_grad()
+        pred_pid = self.model(features_norm)
+        loss = self.loss_fn(pred_pid, target_tensor, features_norm)
+        loss.backward()
+        self.optimizer.step()
+        print(f"{self.name} online learning update | loss: {loss.item():.6f} | "
+              f"Kp={self.current_kp:.4f}, Ki={self.current_ki:.4f}, "
+              f"Kd={self.current_kd:.4f}, bias={self.bias_estimate:.4f}")
+
+
+# ================ configuration ================
+TEMP_ALARM_LOW = 15.0
+TEMP_ALARM_HIGH = 45.0
+SERIAL_PORT = 'COM5'
+BAUDRATE = 230400
+timestamp = datetime.now().strftime("%Y%m%d_%H.%M.%S")
+output_dir = os.path.join(os.getcwd(), "logs", timestamp)
+os.makedirs(output_dir, exist_ok=True)
+csv_filename = os.path.join(output_dir, f"temp_power_log_{timestamp}.csv")
+TEMP_TARGET = 25.000
+POWER_TARGET_mW = 19.95
+POWER_CALIB_NORMAL = {
+    'pd_target_offset': 0.002,
+    'bias_correction': 0.0
+}
+POWER_CALIB_HIGH_TEMP = {
+    'pd_target_offset': -0.001,
+    'bias_correction': -0.2
+}
+pd_target_normal = 0.00905 * POWER_TARGET_mW + POWER_CALIB_NORMAL['pd_target_offset']
+pd_target_high_temp = 0.00905 * POWER_TARGET_mW + POWER_CALIB_HIGH_TEMP['pd_target_offset']
+PD_TARGET = pd_target_normal
+LD_MIN = 50.0
+LD_MAX = 90.0
+TEC_MIN = -2.130
+TEC_MAX = 2.130
+INIT_LD = 50
+INIT_TEC = 0
+last_process_time = 0
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+# ================ protocol definition ================
+HEADER = 0x55
+FOOTER = 0xAA
+CMD_REPORT = 0x01
+CMD_CONTROL = 0x02
+FRAME_LENGTH = 17
+
+@dataclass
+class Config:
+    temp_target: float = TEMP_TARGET
+    power_target: float = PD_TARGET
+    seq_length: int = 50
+    dt: float = 0.1
+    online_learning_rate: float = 0.001
+
+
+cfg = Config()
+
+temp_controller = AbsolutePIDController(
+    seq_length=cfg.seq_length,
+    dt=cfg.dt,
+    initial_x=INIT_TEC,
+    x_min=TEC_MIN,
+    x_max=TEC_MAX,
+    target=cfg.temp_target,
+    learning_rate=cfg.online_learning_rate,
+    control_direction=-1,
+    name="temperature",
+    control_type="bidirectional",
+    initial_pid_params=(0.189, 0.044, 0.16221, 0.52)
+)
+
+power_controller = AbsolutePIDController(
+    seq_length=cfg.seq_length,
+    dt=cfg.dt,
+    initial_x=INIT_LD,
+    x_min=LD_MIN,
+    x_max=LD_MAX,
+    target=cfg.power_target,
+    learning_rate=cfg.online_learning_rate,
+    control_direction=1,
+    name="power",
+    control_type="unidirectional",
+    initial_pid_params=(1.5, 0, 0)
+)
+
+try:
+    ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=0.1)
+    print(f"Serial port {SERIAL_PORT} opened successfully")
+except Exception as e:
+    print(f"failed to open serial port: {str(e)}")
+    ser = None
+
+buffer = deque(maxlen=2048)
+
+# variables used for bias initialization
+temp_samples = []  # store the first three temperature samples
+bias_initialized = False  # flag whether bias has been initialized
+
+# ================ protocol processing functions ================
+def bytes_to_hex(byte_data):  # convert
+    return ' '.join(f"{b:02X}" for b in byte_data)
+
+
+def parse_frame(data):  # parse 17-byte frame, return dict or None
+    if len(data) != FRAME_LENGTH:
+        print(f"Invalid frame length: {len(data)} bytes")
+        return None
+    if data[0] != HEADER or data[-1] != FOOTER:
+        print(f"Frame header/footer error: 0x{data[0]:02X}/0x{data[-1]:02X}")
+        return None
+    checksum = sum(data[1:-2]) & 0xFF
+    if checksum != data[-2]:
+        print(f"Checksum error: calc 0x{checksum:02X}, actual 0x{data[-2]:02X}")
+        return None
+    cmd = data[1]
+    payload = data[2:FRAME_LENGTH - 2]
+    return {'cmd': cmd, 'payload': payload}
+
+
+def generate_control_frame(ld_current, tec_current):
+    payload = struct.pack("<ff", ld_current, tec_current)
+    frame = bytearray()
+    frame.append(HEADER)
+    frame.append(CMD_CONTROL)
+    frame.extend(payload)
+    frame.append(0x00)
+    checksum = sum(frame[1:-1]) & 0xFF
+    frame[-1] = checksum
+    frame.append(FOOTER)
+    return bytes(frame)
+
+
+# ================ main loop / communication mode ================
+DISABLE_TEMP_CONTROL = False
+temp_alarm_triggered = False
+ld_output = INIT_LD
+tec_output = INIT_TEC
+
+print("System initializing...")
+with open(csv_filename, 'w', newline='') as csvfile:
+    csv_writer = csv.writer(csvfile)
+    csv_writer.writerow([
+        "timestamp", "PD_current_mA", "temperature_C", "power_mW",
+        "LD_current_mA", "TEC_current_mA",
+        "temp_error", "temp_integral", "temp_derivative",
+        "power_error", "power_integral", "power_derivative"
+    ])
+
+    if ser is None:
+        print("Serial port not opened, exit.")
+    else:
+        last_bias_update_check = time.time()
+        print("System initialization complete")
+        print(f"Temperature alarm range: ≤{TEMP_ALARM_LOW}°C or ≥{TEMP_ALARM_HIGH}°C")
+
+        while True:
+            try:
+                data = ser.read(1024)
+                if data:
+                    buffer.extend(data)
+                while len(buffer) >= FRAME_LENGTH:
+                    frame_candidate = bytes([buffer.popleft() for _ in range(FRAME_LENGTH)])
+                    result = parse_frame(frame_candidate)
+                    if result and result['cmd'] == CMD_REPORT:
+                        payload = result['payload']
+                        pd_current, temperature = struct.unpack("<ff", payload[0:8])
+                        power = pd_current * 2.2 * 1000.0 / 50.0
+                        now = time.time()
+
+                        if temperature <= TEMP_ALARM_LOW:
+                            print("\n!!! LOW TEMPERATURE ALARM !!! current temperature: {:.2f}°C ≤ {:.2f}°C"
+                                  .format(temperature, TEMP_ALARM_LOW))
+                            DISABLE_TEMP_CONTROL = True
+                        elif temperature >= TEMP_ALARM_HIGH:
+                            print("\n!!! HIGH TEMPERATURE ALARM !!! current temperature: {:.2f}°C ≥ {:.2f}°C"
+                                  .format(temperature, TEMP_ALARM_HIGH))
+                            DISABLE_TEMP_CONTROL = True
+                        else:
+                            DISABLE_TEMP_CONTROL = False
+
+                        if not bias_initialized:
+                            temp_samples.append(temperature)
+                            print(f"Collect temperature sample #{len(temp_samples)}: {temperature:.2f}°C")
+                            if len(temp_samples) >= 3:
+                                avg_temp = sum(temp_samples) / len(temp_samples)
+                                temp_controller.set_bias_based_on_temperature(avg_temp)
+                                bias_initialized = True
+                                print(f"Temperature controller bias initialized to: {temp_controller.bias_estimate:.4f}mA")
+                                if avg_temp > 28.0:
+                                    power_controller.reset_parameters(
+                                        new_kp=power_controller.initial_kp,
+                                        new_ki=power_controller.initial_ki,
+                                        new_kd=power_controller.initial_kd,
+                                        new_bias=POWER_CALIB_HIGH_TEMP['bias_correction']
+                                    )
+                                    print("Initialize with high ambient temperature power calibration parameters")
+                                else:
+                                    power_controller.reset_parameters(
+                                        new_kp=power_controller.initial_kp,
+                                        new_ki=power_controller.initial_ki,
+                                        new_kd=power_controller.initial_kd,
+                                        new_bias=POWER_CALIB_NORMAL['bias_correction']
+                                    )
+                                    print("Initialize with normal temperature power calibration parameters")
+                        else:
+                            current_time_bias = time.time()
+                            if current_time_bias - last_bias_update_check >= 30.0:
+                                temp_controller.set_bias_based_on_temperature(temperature)
+                                last_bias_update_check = current_time_bias
+
+                        if now - last_process_time >= cfg.dt:
+                            last_process_time = now
+                            temp_controller.set_target(TEMP_TARGET)
+                            if DISABLE_TEMP_CONTROL:
+                                tec_output = 0
+                            else:
+                                tec_output, temp_error, temp_integral, temp_derivative = \
+                                    temp_controller.update(temperature)
+                            power_controller.set_target(PD_TARGET)
+                            ld_output, power_error, power_integral, power_derivative = \
+                                power_controller.update(pd_current)
+
+                            power_controller.online_train(power, ld_output)
+
+                            cmd_frame = generate_control_frame(ld_output, tec_output)
+                            ser.write(cmd_frame)
+
+                            csv_writer.writerow([
+                                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                pd_current, temperature, power,
+                                ld_output, tec_output,
+                                temp_error if not DISABLE_TEMP_CONTROL else 0.0,
+                                temp_integral if not DISABLE_TEMP_CONTROL else 0.0,
+                                temp_derivative if not DISABLE_TEMP_CONTROL else 0.0,
+                                power_error, power_integral, power_derivative
+                            ])
+
+                            print(f"Received data: PD={pd_current:.6f}mA, Temp={temperature:.3f}°C, Power={power:.4f}mW")
+                            print(f"Sent command: LD={ld_output:.4f}mA, TEC={tec_output:.4f}mA")
+                            print(
+                                f"Current targets: temperature={TEMP_TARGET:.3f}°C, "
+                                f"PD current target={PD_TARGET:.6f}mA, power={POWER_TARGET_mW:.2f}mW"
+                            )
+
+                            if DISABLE_TEMP_CONTROL:
+                                print("!!! Temperature control disabled - TEC current forced to 0 !!!")
+
+                            protection_note = []
+                            if ld_output <= LD_MIN:
+                                protection_note.append("LD current at minimum limit")
+                            if ld_output >= LD_MAX:
+                                protection_note.append("LD current at maximum limit")
+                            if tec_output <= TEC_MIN:
+                                protection_note.append("TEC current at minimum limit")
+                            if tec_output >= TEC_MAX:
+                                protection_note.append("TEC current at maximum limit")
+                            if protection_note:
+                                print(f"Protection is active: {', '.join(protection_note)}")
+
+                            print(
+                                f"Temperature controller data: {temp_controller.data_collected} samples, "
+                                f"Power controller data: {power_controller.data_collected} samples"
+                            )
+
+                            if bias_initialized:
+                                if temp_controller.bias_locked:
+                                    if temp_controller.last_bias_update_time is not None:
+                                        lock_elapsed = time.time() - temp_controller.last_bias_update_time
+                                        lock_remaining = max(
+                                            temp_controller.bias_lock_seconds - lock_elapsed, 0.0)
+                                        print(
+                                            f"Current bias: {temp_controller.bias_estimate:.4f}mA | "
+                                            f"lock time remaining: {lock_remaining:.1f}s"
+                                        )
+                                    else:
+                                        print(
+                                            f"Current bias: {temp_controller.bias_estimate:.4f}mA "
+                                            f"(lock time info unavailable)")
+                                else:
+                                    print(f"Current bias: {temp_controller.bias_estimate:.4f}mA")
+                        csvfile.flush()
+
+            except KeyboardInterrupt:
+                print("\nCommunication mode terminated")
+                break
+            except Exception as e:
+                print(f"Error: {e}")
+                time.sleep(1)
